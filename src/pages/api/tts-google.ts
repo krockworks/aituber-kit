@@ -29,7 +29,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse<Data>) {
           body: JSON.stringify({
             input: { text: message },
             voice: { languageCode: languageCode, name: ttsType },
-            audioConfig: { audioEncoding: 'MP3' },
+            audioConfig: { audioEncoding: 'LINEAR16' },
           }),
         }
       )
@@ -47,7 +47,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse<Data>) {
       const request: google.cloud.texttospeech.v1.ISynthesizeSpeechRequest = {
         input: { text: message },
         voice: { languageCode: languageCode, name: ttsType },
-        audioConfig: { audioEncoding: 'MP3' },
+        audioConfig: { audioEncoding: 'LINEAR16' },
       }
 
       const [response] = await client.synthesizeSpeech(request)
