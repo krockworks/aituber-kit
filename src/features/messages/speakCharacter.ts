@@ -245,6 +245,34 @@ async function synthesizeVoice(
   }
 }
 
+// 音声がない場合のダミー音声（無音WAV）を、セリフの長さから推定した時間分だけ作る
+const createSilentWavBuffer = (text: string): ArrayBuffer => {
+  const sampleRate = 22050
+  const duration = Math.min(8, Math.max(1, text.length * 0.12))
+  const sampleCount = Math.floor(sampleRate * duration)
+  const buffer = new ArrayBuffer(44 + sampleCount * 2)
+  const view = new DataView(buffer)
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) {
+      view.setUint8(offset + i, s.charCodeAt(i))
+    }
+  }
+  writeStr(0, 'RIFF')
+  view.setUint32(4, 36 + sampleCount * 2, true)
+  writeStr(8, 'WAVE')
+  writeStr(12, 'fmt ')
+  view.setUint32(16, 16, true)
+  view.setUint16(20, 1, true)
+  view.setUint16(22, 1, true)
+  view.setUint32(24, sampleRate, true)
+  view.setUint32(28, sampleRate * 2, true)
+  view.setUint16(32, 2, true)
+  view.setUint16(34, 16, true)
+  writeStr(36, 'data')
+  view.setUint32(40, sampleCount * 2, true)
+  return buffer
+}
+
 const createSpeakCharacter = () => {
   const acquireSynthesisSlot = createConcurrencyLimiter(
     MAX_CONCURRENT_SYNTHESIS
@@ -277,8 +305,13 @@ const createSpeakCharacter = () => {
       }
 
       if (!result.audio) {
-        result.onComplete?.()
-        continue
+        // 音声合成に失敗した場合でも、セリフが表示されている間は
+        // 口パクさせるため、推定の読み上げ時間分の無音音声で発話させる
+        result.audio = {
+          kind: 'buffer',
+          audioBuffer: createSilentWavBuffer(result.talk.message),
+          isNeedDecode: true,
+        }
       }
 
       if (result.tokenAtStart !== SpeakQueue.currentStopToken) {

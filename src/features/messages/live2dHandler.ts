@@ -50,11 +50,33 @@ export class Live2DHandler {
       internalModel.motionManager?.lipSyncIds?.length > 0
         ? internalModel.motionManager.lipSyncIds
         : ['ParamMouthOpenY']
+    // 音声がほぼ無音（TTS失敗時のダミー音声など）の場合は、
+    // 音量ではなく「話しているように見える」口の動きにする
+    let maxEnvelope = 0
+    for (let f = 0; f < envelope.length; f++) {
+      if (envelope[f] > maxEnvelope) maxEnvelope = envelope[f]
+    }
+    const silentMode = maxEnvelope < 0.01
+    let flapTarget = 0
+    let flapCurrent = 0
+    let flapNextChange = 0
     const startedAt = performance.now()
     const onBeforeUpdate = () => {
-      const t = (performance.now() - startedAt) / 1000
-      const idx = Math.floor(t * 20)
-      const value = idx < envelope.length ? envelope[idx] : 0
+      let value: number
+      if (silentMode) {
+        const nowMs = performance.now()
+        if (nowMs >= flapNextChange) {
+          flapTarget =
+            Math.random() < 0.3 ? 0 : 0.25 + Math.random() * 0.75
+          flapNextChange = nowMs + 80 + Math.random() * 90
+        }
+        flapCurrent += (flapTarget - flapCurrent) * 0.4
+        value = flapCurrent
+      } else {
+        const t = (performance.now() - startedAt) / 1000
+        const idx = Math.floor(t * 20)
+        value = idx < envelope.length ? envelope[idx] : 0
+      }
       try {
         for (const id of lipSyncIds) {
           coreModel.setParameterValueById(id, value)
