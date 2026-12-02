@@ -123,7 +123,8 @@ export function preprocessMessage(
 
 async function synthesizeVoice(
   talk: Talk,
-  voiceType: AIVoice
+  voiceType: AIVoice,
+  quiet = false
 ): Promise<ArrayBuffer | null> {
   const ss = settingsStore.getState()
 
@@ -240,7 +241,11 @@ async function synthesizeVoice(
         return null
     }
   } catch (error) {
-    handleTTSError(error, voiceType)
+    if (quiet) {
+      logger.error('TTS synthesis failed (silent fallback):', error)
+    } else {
+      handleTTSError(error, voiceType)
+    }
     return null
   }
 }
@@ -464,7 +469,7 @@ const createSpeakCharacter = () => {
               sampleRate: streamed.sampleRate,
             }
           } else {
-            const buffer = await synthesizeVoice(talk, ss.selectVoice)
+            const buffer = await synthesizeVoice(talk, ss.selectVoice, true)
             audio = buffer
               ? { kind: 'buffer', audioBuffer: buffer, isNeedDecode }
               : null
