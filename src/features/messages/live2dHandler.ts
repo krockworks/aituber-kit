@@ -6,6 +6,82 @@ import type { PlaybackObserver } from './characterRenderer'
 
 export class Live2DHandler {
   private static idleMotionInterval: NodeJS.Timeout | null = null // インターバルIDを保持
+  private static lipSyncCleanup: (() => void) | null = null
+
+  // ライブラリ内蔵のリップシンク（WebAudioアナライザ依存）が iOS Safari で
+  // 動作しないため、デコード済み音声の音量エンベロープから口を直接駆動する。
+  // モデルの beforeModelUpdate（内蔵リップシンク適用後・描画直前）で
+  // ParamMouthOpenY を上書きするので、競合なく確実に反映される。
+  private static startEnvelopeLipSync(
+    live2dViewer: any,
+    decodedAudio: AudioBuffer
+  ) {
+    this.stopEnvelopeLipSync()
+    const internalModel = live2dViewer?.internalModel
+    const coreModel = internalModel?.coreModel
+    if (!internalModel || !coreModel) return
+
+    // 50ms ごとの RMS エンベロープを計算
+    const sampleRate = decodedAudio.sampleRate
+    const windowSize = Math.floor(sampleRate / 20)
+    const channels: Float32Array[] = []
+    for (let c = 0; c < decodedAudio.numberOfChannels; c++) {
+      channels.push(decodedAudio.getChannelData(c))
+    }
+    const frameCount = Math.max(1, Math.floor(decodedAudio.length / windowSize))
+    const envelope = new Float32Array(frameCount)
+    for (let f = 0; f < frameCount; f++) {
+      let sum = 0
+      const start = f * windowSize
+      for (let i = 0; i < windowSize; i++) {
+        let v = 0
+        for (const ch of channels) v += ch[start + i] / channels.length
+        sum += v * v
+      }
+      const rms = Math.sqrt(sum / windowSize)
+      envelope[f] = Math.min(1, Math.max(0, (rms - 0.015) * 3.2))
+    }
+    // ちらつき防止のスムージング（リリースを緩やかに）
+    for (let f = 1; f < frameCount; f++) {
+      envelope[f] = Math.max(envelope[f], envelope[f - 1] * 0.65)
+    }
+
+    const lipSyncIds: string[] =
+      internalModel.motionManager?.lipSyncIds?.length > 0
+        ? internalModel.motionManager.lipSyncIds
+        : ['ParamMouthOpenY']
+    const startedAt = performance.now()
+    const onBeforeUpdate = () => {
+      const t = (performance.now() - startedAt) / 1000
+      const idx = Math.floor(t * 20)
+      const value = idx < envelope.length ? envelope[idx] : 0
+      try {
+        for (const id of lipSyncIds) {
+          coreModel.setParameterValueById(id, value)
+        }
+      } catch {
+        // モデル破棄時などは無視
+      }
+    }
+    internalModel.on('beforeModelUpdate', onBeforeUpdate)
+    this.lipSyncCleanup = () => {
+      try {
+        internalModel.off('beforeModelUpdate', onBeforeUpdate)
+        for (const id of lipSyncIds) {
+          coreModel.setParameterValueById(id, 0)
+        }
+      } catch {
+        // 無視
+      }
+    }
+  }
+
+  private static stopEnvelopeLipSync() {
+    if (this.lipSyncCleanup) {
+      this.lipSyncCleanup()
+      this.lipSyncCleanup = null
+    }
+  }
 
   static async speak(
     audioBuffer: ArrayBuffer,
@@ -112,9 +188,13 @@ export class Live2DHandler {
       const finish = () => {
         if (resolved) return
         resolved = true
+        Live2DHandler.stopEnvelopeLipSync()
         resolve()
         URL.revokeObjectURL(audioUrl)
       }
+
+      // 音量エンベロープによる口パク駆動を開始（内蔵リップシンクの代替）
+      Live2DHandler.startEnvelopeLipSync(live2dViewer, decodedAudio)
 
       // ライブラリ経由の終了通知
       live2dViewer.speak(audioUrl, {
@@ -136,6 +216,7 @@ export class Live2DHandler {
   }
 
   static async stopSpeaking() {
+    Live2DHandler.stopEnvelopeLipSync()
     const hs = homeStore.getState()
     const live2dViewer = hs.live2dViewer
     if (!live2dViewer) return
