@@ -149,7 +149,7 @@ const Live2DComponent = (): JSX.Element => {
       await new Promise((resolve, reject) => {
         newModel.once('load', () => resolve(true))
         newModel.once('error', (e) => reject(e))
-        setTimeout(() => reject(new Error('Model load timeout')), 10000)
+        setTimeout(() => reject(new Error('Model load timeout')), 60000)
       })
 
       if (requestId !== loadRequestIdRef.current) {
