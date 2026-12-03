@@ -7,6 +7,8 @@ import type { PlaybackObserver } from './characterRenderer'
 export class Live2DHandler {
   private static idleMotionInterval: NodeJS.Timeout | null = null // インターバルIDを保持
   private static lipSyncCleanup: (() => void) | null = null
+  private static lipSyncStopTimer: ReturnType<typeof setTimeout> | null = null
+  private static sharedAudioContext: AudioContext | null = null
 
   // ライブラリ内蔵のリップシンク（WebAudioアナライザ依存）が iOS Safari で
   // 動作しないため、デコード済み音声の音量エンベロープから口を直接駆動する。
@@ -14,36 +16,45 @@ export class Live2DHandler {
   // ParamMouthOpenY を上書きするので、競合なく確実に反映される。
   private static startEnvelopeLipSync(
     live2dViewer: any,
-    decodedAudio: AudioBuffer
+    decodedAudio: AudioBuffer | null,
+    fallbackDurationSec = 0
   ) {
     this.stopEnvelopeLipSync()
     const internalModel = live2dViewer?.internalModel
     const coreModel = internalModel?.coreModel
     if (!internalModel || !coreModel) return
 
-    // 50ms ごとの RMS エンベロープを計算
-    const sampleRate = decodedAudio.sampleRate
-    const windowSize = Math.floor(sampleRate / 20)
-    const channels: Float32Array[] = []
-    for (let c = 0; c < decodedAudio.numberOfChannels; c++) {
-      channels.push(decodedAudio.getChannelData(c))
-    }
-    const frameCount = Math.max(1, Math.floor(decodedAudio.length / windowSize))
-    const envelope = new Float32Array(frameCount)
-    for (let f = 0; f < frameCount; f++) {
-      let sum = 0
-      const start = f * windowSize
-      for (let i = 0; i < windowSize; i++) {
-        let v = 0
-        for (const ch of channels) v += ch[start + i] / channels.length
-        sum += v * v
+    let durationSec = fallbackDurationSec
+    let envelope = new Float32Array(0)
+    if (decodedAudio) {
+      durationSec = decodedAudio.duration || fallbackDurationSec
+      // 50ms ごとの RMS エンベロープを計算
+      const sampleRate = decodedAudio.sampleRate
+      const windowSize = Math.floor(sampleRate / 20)
+      const channels: Float32Array[] = []
+      for (let c = 0; c < decodedAudio.numberOfChannels; c++) {
+        channels.push(decodedAudio.getChannelData(c))
       }
-      const rms = Math.sqrt(sum / windowSize)
-      envelope[f] = Math.min(1, Math.max(0, (rms - 0.015) * 3.2))
-    }
-    // ちらつき防止のスムージング（リリースを緩やかに）
-    for (let f = 1; f < frameCount; f++) {
-      envelope[f] = Math.max(envelope[f], envelope[f - 1] * 0.65)
+      const frameCount = Math.max(
+        1,
+        Math.floor(decodedAudio.length / windowSize)
+      )
+      envelope = new Float32Array(frameCount)
+      for (let f = 0; f < frameCount; f++) {
+        let sum = 0
+        const start = f * windowSize
+        for (let i = 0; i < windowSize; i++) {
+          let v = 0
+          for (const ch of channels) v += ch[start + i] / channels.length
+          sum += v * v
+        }
+        const rms = Math.sqrt(sum / windowSize)
+        envelope[f] = Math.min(1, Math.max(0, (rms - 0.015) * 3.2))
+      }
+      // ちらつき防止のスムージング（リリースを緩やかに）
+      for (let f = 1; f < frameCount; f++) {
+        envelope[f] = Math.max(envelope[f], envelope[f - 1] * 0.65)
+      }
     }
 
     const lipSyncIds: string[] =
@@ -86,6 +97,12 @@ export class Live2DHandler {
       }
     }
     internalModel.on('beforeModelUpdate', onBeforeUpdate)
+    // 音声再生の成否（iOSの自動再生ブロック等）に口の動きが巻き込まれないよう、
+    // 駆動の停止は発話時間ベースのタイマーで行う
+    this.lipSyncStopTimer = setTimeout(
+      () => this.stopEnvelopeLipSync(),
+      Math.max(0.5, durationSec) * 1000 + 300
+    )
     this.lipSyncCleanup = () => {
       try {
         internalModel.off('beforeModelUpdate', onBeforeUpdate)
@@ -99,6 +116,10 @@ export class Live2DHandler {
   }
 
   private static stopEnvelopeLipSync() {
+    if (this.lipSyncStopTimer) {
+      clearTimeout(this.lipSyncStopTimer)
+      this.lipSyncStopTimer = null
+    }
     if (this.lipSyncCleanup) {
       this.lipSyncCleanup()
       this.lipSyncCleanup = null
@@ -156,41 +177,75 @@ export class Live2DHandler {
         motion = ss.surprisedMotionGroup
     }
 
-    // AudioContextの作成
-    const audioContext = new AudioContext()
-    let decodedAudio: AudioBuffer
-
-    if (isNeedDecode) {
-      // 圧縮音声の場合
-      decodedAudio = await audioContext.decodeAudioData(audioBuffer)
-    } else {
-      // PCM16形式の場合
-      const pcmData = new Int16Array(audioBuffer)
-      const floatData = new Float32Array(pcmData.length)
-      for (let i = 0; i < pcmData.length; i++) {
-        floatData[i] =
-          pcmData[i] < 0 ? pcmData[i] / 32768.0 : pcmData[i] / 32767.0
-      }
-      decodedAudio = audioContext.createBuffer(1, floatData.length, 24000) // sampleRateは必要に応じて調整
-      decodedAudio.getChannelData(0).set(floatData)
+    // AudioContextは共有し、可能な限り resume しておく（iOS対策）
+    if (!this.sharedAudioContext) {
+      this.sharedAudioContext = new AudioContext()
+    }
+    const audioContext = this.sharedAudioContext
+    if (audioContext.state === 'suspended') {
+      audioContext.resume().catch(() => {})
     }
 
-    // デコードされた音声データをBlobに変換
-    const offlineContext = new OfflineAudioContext(
-      decodedAudio.numberOfChannels,
-      decodedAudio.length,
-      decodedAudio.sampleRate
+    // 発話時間の推定（デコードできない場合に口パクを続ける時間）
+    const estimatedDurationSec = Math.min(
+      8,
+      Math.max(1, (talk.message?.length || 0) * 0.12)
     )
-    const source = offlineContext.createBufferSource()
-    source.buffer = decodedAudio
-    source.connect(offlineContext.destination)
-    source.start()
 
-    const renderedBuffer = await offlineContext.startRendering()
-    const audioBlob = await new Blob([this.audioBufferToWav(renderedBuffer)], {
-      type: 'audio/wav',
-    })
-    const audioUrl = URL.createObjectURL(audioBlob)
+    let decodedAudio: AudioBuffer | null = null
+    try {
+      if (isNeedDecode) {
+        // iOS Safari では停止中の AudioContext の decodeAudioData が
+        // 応答しないことがあるため、タイムアウトで打ち切る
+        decodedAudio = await Promise.race([
+          audioContext.decodeAudioData(audioBuffer.slice(0)),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('decode timeout')), 3000)
+          ),
+        ])
+      } else {
+        // PCM16形式の場合
+        const pcmData = new Int16Array(audioBuffer)
+        const floatData = new Float32Array(pcmData.length)
+        for (let i = 0; i < pcmData.length; i++) {
+          floatData[i] =
+            pcmData[i] < 0 ? pcmData[i] / 32768.0 : pcmData[i] / 32767.0
+        }
+        decodedAudio = audioContext.createBuffer(1, floatData.length, 24000) // sampleRateは必要に応じて調整
+        decodedAudio.getChannelData(0).set(floatData)
+      }
+    } catch (error) {
+      logger.error('Failed to decode audio for lip sync:', error)
+      decodedAudio = null
+    }
+
+    let audioUrl: string
+    if (decodedAudio) {
+      // デコードされた音声データをBlobに変換
+      const offlineContext = new OfflineAudioContext(
+        decodedAudio.numberOfChannels,
+        decodedAudio.length,
+        decodedAudio.sampleRate
+      )
+      const source = offlineContext.createBufferSource()
+      source.buffer = decodedAudio
+      source.connect(offlineContext.destination)
+      source.start()
+
+      const renderedBuffer = await offlineContext.startRendering()
+      const audioBlob = await new Blob(
+        [this.audioBufferToWav(renderedBuffer)],
+        {
+          type: 'audio/wav',
+        }
+      )
+      audioUrl = URL.createObjectURL(audioBlob)
+    } else {
+      // デコードできなくても、元の音声データで再生だけは試みる
+      audioUrl = URL.createObjectURL(
+        new Blob([audioBuffer], { type: 'audio/mpeg' })
+      )
+    }
 
     // Live2Dモデルの表情を設定
     if (expression) {
@@ -210,13 +265,18 @@ export class Live2DHandler {
       const finish = () => {
         if (resolved) return
         resolved = true
-        Live2DHandler.stopEnvelopeLipSync()
+        // 口パク駆動は startEnvelopeLipSync 側のタイマーで止まる。
+        // 再生エラーで即終了しても、発話時間ぶんは口が動き続ける。
         resolve()
         URL.revokeObjectURL(audioUrl)
       }
 
       // 音量エンベロープによる口パク駆動を開始（内蔵リップシンクの代替）
-      Live2DHandler.startEnvelopeLipSync(live2dViewer, decodedAudio)
+      Live2DHandler.startEnvelopeLipSync(
+        live2dViewer,
+        decodedAudio,
+        estimatedDurationSec
+      )
 
       // ライブラリ経由の終了通知
       live2dViewer.speak(audioUrl, {
@@ -232,7 +292,8 @@ export class Live2DHandler {
       observer?.onPlaybackStart?.()
 
       // フォールバック: 音声の理論上の再生時間 + 1 秒で強制解決
-      const fallbackTimeout = (decodedAudio.duration || 0) * 1000 + 1000
+      const fallbackTimeout =
+        (decodedAudio?.duration || estimatedDurationSec) * 1000 + 1000
       setTimeout(finish, fallbackTimeout)
     })
   }
