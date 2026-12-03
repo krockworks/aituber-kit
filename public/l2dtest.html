@@ -17,7 +17,7 @@ window.addEventListener('error', e => log('ERR: ' + e.message));
     const fb = await L.from('/live2d/killme-fb/Model.model3.json');
     fb.scale.set(900 / fb.height * 0.95); fb.x = 60; fb.y = 20;
     app.stage.addChild(fb); log('fb loaded h=' + fb.height);
-    const tw = await L.from('/live2d/killme-tweed/Model.model3.json');
+    const tw = await L.from('/live2d/killme-tweed-v2/Model.model3.json');
     tw.scale.set(900 / tw.height * 0.95); tw.x = 860; tw.y = 20;
     app.stage.addChild(tw); log('tweed loaded h=' + tw.height);
     window.__fb = fb; window.__tw = tw;
